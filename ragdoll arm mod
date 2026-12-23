@@ -1,0 +1,804 @@
+plugins {
+    id 'fabric-loom' version '1.9-SNAPSHOT'
+}
+
+version = '0.1.0'
+group = 'com.ragdollarms'
+base { archivesName = 'ragdoll-arms' }
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+}
+
+package com.ragdollarms.mixin;
+
+import com.ragdollarms.client.ArmController;
+import net.minecraft.client.MinecraftClient;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+/** Stops vanilla clicking while the mouse buttons drive the arms. */
+@Mixin(MinecraftClient.class)
+public class MinecraftClientMixin {
+    @Inject(method = "doAttack", at = @At("HEAD"), cancellable = true)
+    private void ragdollarms$attack(CallbackInfoReturnable<Boolean> cir) {
+        if (ArmController.active()) cir.setReturnValue(false);
+    }
+
+    @Inject(method = "doItemUse", at = @At("HEAD"), cancellable = true)
+    private void ragdollarms$use(CallbackInfo ci) {
+        if (ArmController.active()) ci.cancel();
+    }
+
+    @Inject(method = "handleBlockBreaking", at = @At("HEAD"), cancellable = true)
+    private void ragdollarms$breaking(boolean breaking, CallbackInfo ci) {
+        if (ArmController.active()) ci.cancel();
+    }
+}
+
+package com.ragdollarms.mixin;
+
+import com.ragdollarms.client.ArmController;
+import net.minecraft.client.render.item.HeldItemRenderer;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+@Mixin(HeldItemRenderer.class)
+public class HeldItemRendererMixin {
+    @Inject(method = "renderFirstPersonItem", at = @At("HEAD"), cancellable = true)
+    private void ragdollarms$hideVanillaHands(CallbackInfo ci) {
+        if (ArmController.active()) ci.cancel();
+    }
+}
+
+package com.ragdollarms.mixin;
+
+import com.ragdollarms.client.ArmController;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.AbstractClientPlayerEntity;
+import net.minecraft.client.render.entity.PlayerEntityRenderer;
+import net.minecraft.client.render.entity.model.PlayerEntityModel;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+/** Hides your model's normal arms in third person. */
+@Mixin(PlayerEntityRenderer.class)
+public class PlayerEntityRendererMixin {
+    @Inject(method = "setModelPose", at = @At("TAIL"))
+    private void ragdollarms$hideArms(AbstractClientPlayerEntity player, CallbackInfo ci) {
+        if (player == MinecraftClient.getInstance().player && ArmController.active()) {
+            PlayerEntityModel<AbstractClientPlayerEntity> model = ((PlayerEntityRenderer) (Object) this).getModel();
+            model.leftArm.visible = false;
+            model.rightArm.visible = false;
+            model.leftSleeve.visible = false;
+            model.rightSleeve.visible = false;
+        }
+    }
+}
+
+package com.ragdollarms;
+
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.minecraft.network.RegistryByteBuf;
+import net.minecraft.network.codec.PacketCodec;
+import net.minecraft.network.packet.CustomPayload;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.Vec3d;
+
+/** Client-to-server messages. The server checks every one before acting. */
+public final class Payloads {
+    private static <T extends CustomPayload> CustomPayload.Id<T> id(String name) {
+        return new CustomPayload.Id<>(Identifier.of("ragdollarms", name));
+    }
+
+    private static void writeVec(RegistryByteBuf buf, Vec3d v) {
+        buf.writeDouble(v.x);
+        buf.writeDouble(v.y);
+        buf.writeDouble(v.z);
+    }
+
+    private static Vec3d readVec(RegistryByteBuf buf) {
+        return new Vec3d(buf.readDouble(), buf.readDouble(), buf.readDouble());
+    }
+
+    public record Drag(int entityId, Vec3d target) implements CustomPayload {
+        public static final Id<Drag> ID = id("drag");
+        public static final PacketCodec<RegistryByteBuf, Drag> CODEC = PacketCodec.of(
+                (p, buf) -> { buf.writeVarInt(p.entityId); writeVec(buf, p.target); },
+                buf -> new Drag(buf.readVarInt(), readVec(buf)));
+        @Override public Id<Drag> getId() { return ID; }
+    }
+
+    public record Throw(int entityId, Vec3d velocity) implements CustomPayload {
+        public static final Id<Throw> ID = id("throw");
+        public static final PacketCodec<RegistryByteBuf, Throw> CODEC = PacketCodec.of(
+                (p, buf) -> { buf.writeVarInt(p.entityId); writeVec(buf, p.velocity); },
+                buf -> new Throw(buf.readVarInt(), readVec(buf)));
+        @Override public Id<Throw> getId() { return ID; }
+    }
+
+    public record Punch(int entityId, float speed) implements CustomPayload {
+        public static final Id<Punch> ID = id("punch");
+        public static final PacketCodec<RegistryByteBuf, Punch> CODEC = PacketCodec.of(
+                (p, buf) -> { buf.writeVarInt(p.entityId); buf.writeFloat(p.speed); },
+                buf -> new Punch(buf.readVarInt(), buf.readFloat()));
+        @Override public Id<Punch> getId() { return ID; }
+    }
+
+    public record Smash(BlockHitResult hit, float speed) implements CustomPayload {
+        public static final Id<Smash> ID = id("smash");
+        public static final PacketCodec<RegistryByteBuf, Smash> CODEC = PacketCodec.of(
+                (p, buf) -> { buf.writeBlockHitResult(p.hit); buf.writeFloat(p.speed); },
+                buf -> new Smash(buf.readBlockHitResult(), buf.readFloat()));
+        @Override public Id<Smash> getId() { return ID; }
+    }
+
+    public record Place(boolean mainHand, BlockHitResult hit) implements CustomPayload {
+        public static final Id<Place> ID = id("place");
+        public static final PacketCodec<RegistryByteBuf, Place> CODEC = PacketCodec.of(
+                (p, buf) -> { buf.writeBoolean(p.mainHand); buf.writeBlockHitResult(p.hit); },
+                buf -> new Place(buf.readBoolean(), buf.readBlockHitResult()));
+        @Override public Id<Place> getId() { return ID; }
+    }
+
+    /** Sent while hanging so that climbing does not build up fall damage. */
+    public record Cling() implements CustomPayload {
+        public static final Id<Cling> ID = id("cling");
+        public static final PacketCodec<RegistryByteBuf, Cling> CODEC = PacketCodec.unit(new Cling());
+        @Override public Id<Cling> getId() { return ID; }
+    }
+
+    static void register() {
+        PayloadTypeRegistry.playC2S().register(Drag.ID, Drag.CODEC);
+        PayloadTypeRegistry.playC2S().register(Throw.ID, Throw.CODEC);
+        PayloadTypeRegistry.playC2S().register(Punch.ID, Punch.CODEC);
+        PayloadTypeRegistry.playC2S().register(Smash.ID, Smash.CODEC);
+        PayloadTypeRegistry.playC2S().register(Place.ID, Place.CODEC);
+        PayloadTypeRegistry.playC2S().register(Cling.ID, Cling.CODEC);
+    }
+}
+
+package com.ragdollarms;
+
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.block.BlockState;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.attribute.EntityAttributes;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.BlockItem;
+import net.minecraft.item.ItemStack;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+public class RagdollArms implements ModInitializer {
+    private static final double REACH = 4.5;
+
+    private static final class State {
+        long lastPunch;
+        long lastSmash;
+        BlockPos cracking;
+        float damage;
+    }
+
+    private final Map<UUID, State> states = new HashMap<>();
+
+    @Override
+    public void onInitialize() {
+        Payloads.register();
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> states.remove(handler.player.getUuid()));
+
+        ServerPlayNetworking.registerGlobalReceiver(Payloads.Drag.ID, (payload, ctx) -> {
+            ServerPlayerEntity player = ctx.player();
+            Entity target = reachable(player, payload.entityId());
+            if (target == null || !near(player, payload.target()) || tooHeavy(target)) return;
+            Vec3d pull = payload.target().subtract(target.getBoundingBox().getCenter()).multiply(0.5);
+            push(target, clamp(pull, 1.0));
+        });
+
+        ServerPlayNetworking.registerGlobalReceiver(Payloads.Throw.ID, (payload, ctx) -> {
+            Entity target = reachable(ctx.player(), payload.entityId());
+            if (target == null || tooHeavy(target) || !finite(payload.velocity())) return;
+            push(target, clamp(payload.velocity(), 1.8));
+        });
+
+        ServerPlayNetworking.registerGlobalReceiver(Payloads.Punch.ID, (payload, ctx) -> {
+            ServerPlayerEntity player = ctx.player();
+            Entity target = reachable(player, payload.entityId());
+            if (!(target instanceof LivingEntity living) || !Float.isFinite(payload.speed())) return;
+            State state = state(player);
+            long now = player.getServerWorld().getTime();
+            if (now - state.lastPunch < 8) return;
+            state.lastPunch = now;
+
+            float power = Math.min(Math.max(payload.speed(), 0f), 1.2f);
+            float base = (float) player.getAttributeValue(EntityAttributes.GENERIC_ATTACK_DAMAGE);
+            if (living.damage(player.getDamageSources().playerAttack(player), base * (0.5f + power))) {
+                Vec3d away = living.getPos().subtract(player.getPos()).normalize();
+                living.takeKnockback(power, -away.x, -away.z);
+                living.velocityModified = true;
+            }
+        });
+
+        ServerPlayNetworking.registerGlobalReceiver(Payloads.Smash.ID, (payload, ctx) -> {
+            ServerPlayerEntity player = ctx.player();
+            BlockPos pos = payload.hit().getBlockPos();
+            if (!near(player, Vec3d.ofCenter(pos)) || !Float.isFinite(payload.speed())) return;
+            if (!player.getServerWorld().canPlayerModifyAt(player, pos)) return;
+            BlockState block = player.getServerWorld().getBlockState(pos);
+            float hardness = block.getHardness(player.getServerWorld(), pos);
+            if (block.isAir() || hardness < 0) return;
+
+            State state = state(player);
+            long now = player.getServerWorld().getTime();
+            if (now - state.lastSmash < 6) return;
+            if (!pos.equals(state.cracking) || now - state.lastSmash > 60) {
+                state.cracking = pos.toImmutable();
+                state.damage = 0;
+            }
+            state.lastSmash = now;
+
+            float tool = player.getMainHandStack().getMiningSpeedMultiplier(block);
+            state.damage += Math.min(Math.max(payload.speed(), 0f), 1.2f) * tool;
+            if (player.isCreative() || state.damage >= hardness) {
+                player.interactionManager.tryBreakBlock(pos);
+                state.cracking = null;
+            } else {
+                player.getServerWorld().syncWorldEvent(2001, pos, net.minecraft.block.Block.getRawIdFromState(block));
+            }
+        });
+
+        ServerPlayNetworking.registerGlobalReceiver(Payloads.Place.ID, (payload, ctx) -> {
+            ServerPlayerEntity player = ctx.player();
+            if (!near(player, payload.hit().getPos())) return;
+            if (!player.getServerWorld().canPlayerModifyAt(player, payload.hit().getBlockPos())) return;
+            Hand hand = payload.mainHand() ? Hand.MAIN_HAND : Hand.OFF_HAND;
+            ItemStack stack = player.getStackInHand(hand);
+            if (!(stack.getItem() instanceof BlockItem)) return;
+            player.interactionManager.interactBlock(player, player.getServerWorld(), stack, hand, payload.hit());
+        });
+
+        ServerPlayNetworking.registerGlobalReceiver(Payloads.Cling.ID, (payload, ctx) -> ctx.player().fallDistance = 0);
+    }
+
+    private State state(ServerPlayerEntity player) {
+        return states.computeIfAbsent(player.getUuid(), id -> new State());
+    }
+
+    private static boolean finite(Vec3d v) {
+        return Double.isFinite(v.x) && Double.isFinite(v.y) && Double.isFinite(v.z);
+    }
+
+    private static boolean near(ServerPlayerEntity player, Vec3d pos) {
+        return finite(pos) && player.getEyePos().squaredDistanceTo(pos) <= REACH * REACH;
+    }
+
+    private static Entity reachable(ServerPlayerEntity player, int entityId) {
+        Entity e = player.getServerWorld().getEntityById(entityId);
+        if (e == null || e == player || e.isRemoved() || e.isSpectator() || player.isSpectator()) return null;
+        if (e instanceof PlayerEntity other && !player.shouldDamagePlayer(other)) return null;
+        return e.getBoundingBox().squaredMagnitude(player.getEyePos()) <= REACH * REACH ? e : null;
+    }
+
+    private static boolean tooHeavy(Entity e) {
+        return e.getWidth() * e.getWidth() * e.getHeight() > 4f;
+    }
+
+    private static Vec3d clamp(Vec3d v, double max) {
+        return v.length() > max ? v.normalize().multiply(max) : v;
+    }
+
+    private static void push(Entity e, Vec3d velocity) {
+        e.setVelocity(velocity);
+        e.velocityModified = true;
+    }
+}
+
+package com.ragdollarms.client;
+
+import net.minecraft.util.math.Vec3d;
+
+/** A two-bone ragdoll arm simulated with Verlet integration at 20 ticks per second. */
+public class Arm {
+    public static final double BONE = 0.75;
+
+    public final boolean right;
+    public Vec3d shoulder, elbow, hand;
+    public Vec3d prevShoulder, prevElbow, prevHand;
+
+    public Vec3d anchor;          // where the hand is gripping a block, or null
+    public int grabbed = -1;      // entity id being held, or -1
+    public int heldTicks;
+    public int cooldown;
+    public boolean spent;         // button must be released before acting again
+
+    public Arm(boolean right) {
+        this.right = right;
+    }
+
+    public void reset(Vec3d at) {
+        shoulder = prevShoulder = at;
+        elbow = prevElbow = at.add(0, -BONE, 0);
+        hand = prevHand = at.add(0, -BONE * 2, 0);
+        anchor = null;
+        grabbed = -1;
+        heldTicks = cooldown = 0;
+        spent = false;
+    }
+
+    /** Hand movement relative to the body during the last tick. */
+    public Vec3d swing() {
+        return hand.subtract(prevHand).subtract(shoulder.subtract(prevShoulder));
+    }
+
+    /** Advance one tick. A null target means the arm is limp. */
+    public void step(Vec3d newShoulder, Vec3d target) {
+        Vec3d body = newShoulder.subtract(shoulder);
+        Vec3d elbowVel = elbow.subtract(prevElbow).subtract(body).multiply(0.75).add(body);
+        Vec3d handVel = hand.subtract(prevHand).subtract(body).multiply(target == null ? 0.82 : 0.5).add(body);
+
+        prevShoulder = shoulder;
+        prevElbow = elbow;
+        prevHand = hand;
+        shoulder = newShoulder;
+
+        if (anchor != null) {
+            hand = anchor;
+            elbow = elbow.add(elbowVel.multiply(0.3)).add(0, -0.05, 0);
+        } else {
+            elbow = elbow.add(elbowVel).add(0, -0.08, 0);
+            hand = target == null
+                    ? hand.add(handVel).add(0, -0.08, 0)
+                    : hand.add(handVel).add(target.subtract(hand).multiply(0.45));
+        }
+
+        for (int i = 0; i < 6; i++) {
+            elbow = shoulder.add(direction(shoulder, elbow).multiply(BONE));
+            Vec3d d = direction(elbow, hand);
+            double stretch = elbow.distanceTo(hand) - BONE;
+            if (anchor == null) {
+                hand = hand.subtract(d.multiply(stretch * 0.7));
+                elbow = elbow.add(d.multiply(stretch * 0.3));
+            } else {
+                elbow = elbow.add(d.multiply(stretch));
+            }
+        }
+    }
+
+    private static Vec3d direction(Vec3d from, Vec3d to) {
+        Vec3d d = to.subtract(from);
+        return d.lengthSquared() < 1.0e-8 ? new Vec3d(0, -1, 0) : d.normalize();
+    }
+}
+
+package com.ragdollarms.client;
+
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.render.OverlayTexture;
+import net.minecraft.client.render.RenderLayer;
+import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.render.WorldRenderer;
+import net.minecraft.client.render.model.json.ModelTransformationMode;
+import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
+import org.joml.Quaternionf;
+
+public final class ArmRenderer {
+    private static final float HALF = 0.11f;
+
+    public static void render(WorldRenderContext ctx) {
+        if (!ArmController.active() || ctx.consumers() == null) return;
+        MinecraftClient mc = MinecraftClient.getInstance();
+        float delta = ctx.tickCounter().getTickDelta(false);
+        draw(ctx, mc.player, ArmController.LEFT, delta);
+        draw(ctx, mc.player, ArmController.RIGHT, delta);
+    }
+
+    private static void draw(WorldRenderContext ctx, ClientPlayerEntity player, Arm arm, float delta) {
+        Vec3d shoulder = arm.prevShoulder.lerp(arm.shoulder, delta);
+        Vec3d elbow = arm.prevElbow.lerp(arm.elbow, delta);
+        Vec3d hand = arm.prevHand.lerp(arm.hand, delta);
+        VertexConsumer buffer = ctx.consumers().getBuffer(
+                RenderLayer.getEntityCutoutNoCull(player.getSkinTextures().texture()));
+
+        // Skin layout: left edge of the side faces, their top edge, and the cap row.
+        int u = arm.right ? 40 : 32;
+        int v = arm.right ? 20 : 52;
+        segment(ctx, buffer, shoulder, elbow, u, v, v + 6);
+        segment(ctx, buffer, elbow, hand, u, v + 6, v + 12);
+
+        ItemStack stack = arm.right ? player.getMainHandStack() : player.getOffHandStack();
+        if (!stack.isEmpty()) {
+            MatrixStack m = ctx.matrixStack();
+            Vec3d cam = ctx.camera().getPos();
+            m.push();
+            m.translate(hand.x - cam.x, hand.y - cam.y - 0.1, hand.z - cam.z);
+            MinecraftClient.getInstance().getItemRenderer().renderItem(stack, ModelTransformationMode.GROUND,
+                    light(ctx, hand), OverlayTexture.DEFAULT_UV, m, ctx.consumers(), ctx.world(), 0);
+            m.pop();
+        }
+    }
+
+    private static int light(WorldRenderContext ctx, Vec3d pos) {
+        return WorldRenderer.getLightmapCoordinates(ctx.world(), BlockPos.ofFloored(pos));
+    }
+
+    private static void segment(WorldRenderContext ctx, VertexConsumer buf, Vec3d from, Vec3d to,
+                                int u, int v0, int v1) {
+        Vec3d d = to.subtract(from);
+        float len = (float) d.length();
+        if (len < 1.0e-4f) return;
+        Vec3d cam = ctx.camera().getPos();
+        MatrixStack m = ctx.matrixStack();
+        m.push();
+        m.translate(from.x - cam.x, from.y - cam.y, from.z - cam.z);
+        m.multiply(new Quaternionf().rotationTo(0, 1, 0,
+                (float) (d.x / len), (float) (d.y / len), (float) (d.z / len)));
+        MatrixStack.Entry e = m.peek();
+        int light = light(ctx, from);
+        float h = HALF;
+        float[][] corners = {{-h, -h}, {h, -h}, {h, h}, {-h, h}};
+
+        for (int i = 0; i < 4; i++) {
+            float[] a = corners[i], b = corners[(i + 1) % 4];
+            float nx = (a[0] + b[0]) / (2 * h), nz = (a[1] + b[1]) / (2 * h);
+            float u0 = u + i * 4, u1 = u0 + 4;
+            vertex(buf, e, a[0], 0, a[1], u0, v0, light, nx, 0, nz);
+            vertex(buf, e, b[0], 0, b[1], u1, v0, light, nx, 0, nz);
+            vertex(buf, e, b[0], len, b[1], u1, v1, light, nx, 0, nz);
+            vertex(buf, e, a[0], len, a[1], u0, v1, light, nx, 0, nz);
+        }
+        int capV = v0 < 48 ? 16 : 48;
+        for (int end = 0; end < 2; end++) {
+            float y = end == 0 ? 0 : len;
+            float cu = u + 4 + end * 4;
+            for (int i = 0; i < 4; i++) {
+                float[] c = corners[i];
+                vertex(buf, e, c[0], y, c[1], cu + (c[0] > 0 ? 4 : 0), capV + (c[1] > 0 ? 4 : 0),
+                        light, 0, end == 0 ? -1 : 1, 0);
+            }
+        }
+        m.pop();
+    }
+
+    private static void vertex(VertexConsumer buf, MatrixStack.Entry e, float x, float y, float z,
+                               float u, float v, int light, float nx, float ny, float nz) {
+        buf.vertex(e.getPositionMatrix(), x, y, z)
+                .color(255, 255, 255, 255)
+                .texture(u / 64f, v / 64f)
+                .overlay(OverlayTexture.DEFAULT_UV)
+                .light(light)
+                .normal(e, nx, ny, nz);
+    }
+}
+
+package com.ragdollarms.client;
+
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.text.Text;
+import org.lwjgl.glfw.GLFW;
+
+public class RagdollArmsClient implements ClientModInitializer {
+    @Override
+    public void onInitializeClient() {
+        KeyBinding toggle = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.ragdollarms.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, "category.ragdollarms"));
+        KeyBinding fists = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.ragdollarms.fists", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_V, "category.ragdollarms"));
+
+        ClientTickEvents.START_CLIENT_TICK.register(mc -> {
+            while (toggle.wasPressed()) {
+                ArmController.enabled = !ArmController.enabled;
+                if (mc.player != null) {
+                    mc.player.sendMessage(Text.literal(
+                            "Ragdoll arms " + (ArmController.enabled ? "ON" : "OFF")), true);
+                }
+            }
+            ArmController.tick(mc, fists.isPressed());
+        });
+        WorldRenderEvents.AFTER_ENTITIES.register(ArmRenderer::render);
+    }
+}
+
+package com.ragdollarms.client;
+
+import com.ragdollarms.Payloads;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.Entity;
+import net.minecraft.item.BlockItem;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
+
+public final class ArmController {
+    private static final double HANG_LENGTH = 1.55;
+    private static final double SHOULDER_HEIGHT = 1.38;
+    private static final double SWING_HIT = 0.3;
+
+    public static final Arm LEFT = new Arm(false);
+    public static final Arm RIGHT = new Arm(true);
+    public static boolean enabled;
+    private static ClientPlayerEntity owner;
+
+    public static boolean active() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        return enabled && mc.player != null && mc.player == owner
+                && !mc.player.isSpectator() && !mc.player.hasVehicle() && mc.player.isAlive();
+    }
+
+    public static void tick(MinecraftClient mc, boolean fists) {
+        ClientPlayerEntity player = mc.player;
+        if (player == null || !enabled) {
+            owner = null;
+            return;
+        }
+        if (mc.isPaused()) return;
+        if (player != owner) {   // new world, respawn or just toggled on
+            owner = player;
+            LEFT.reset(shoulderOf(player, false));
+            RIGHT.reset(shoulderOf(player, true));
+        }
+        if (!active()) return;
+
+        boolean input = mc.currentScreen == null;
+        update(mc, player, LEFT, input && mc.options.attackKey.isPressed(), fists);
+        update(mc, player, RIGHT, input && mc.options.useKey.isPressed(), fists);
+        climb(mc, player);
+    }
+
+    private static Vec3d shoulderOf(ClientPlayerEntity player, boolean right) {
+        double yaw = Math.toRadians(player.getYaw());
+        Vec3d side = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw)).multiply(right ? 0.36 : -0.36);
+        return player.getPos().add(side).add(0, SHOULDER_HEIGHT - (player.isSneaking() ? 0.3 : 0), 0);
+    }
+
+    private static void update(MinecraftClient mc, ClientPlayerEntity player, Arm arm, boolean held, boolean fists) {
+        Vec3d shoulder = shoulderOf(player, arm.right);
+        if (shoulder.squaredDistanceTo(arm.shoulder) > 16) arm.reset(shoulder);   // teleported
+
+        if (!held) {
+            release(arm);
+            arm.spent = false;
+            arm.heldTicks = 0;
+        } else {
+            arm.heldTicks++;
+        }
+        if (arm.cooldown > 0) arm.cooldown--;
+
+        if (arm.anchor != null && mc.world.getBlockState(
+                net.minecraft.util.math.BlockPos.ofFloored(arm.anchor)).getCollisionShape(
+                mc.world, net.minecraft.util.math.BlockPos.ofFloored(arm.anchor)).isEmpty()) {
+            arm.anchor = null;   // the gripped block is gone
+        }
+
+        Vec3d target = null;
+        if (held && !arm.spent) {
+            Vec3d aim = player.getEyePos().add(player.getRotationVec(1f).multiply(1.7));
+            target = shoulder.add(aim.subtract(shoulder).normalize().multiply(Arm.BONE * 2));
+        }
+        arm.step(shoulder, target);
+
+        // Arms cannot pass through walls.
+        BlockHitResult wall = mc.world.raycast(new RaycastContext(shoulder, arm.hand,
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, player));
+        boolean touching = wall.getType() == HitResult.Type.BLOCK;
+        if (touching && arm.anchor == null) {
+            // Rest just inside the surface so the next tick still registers contact.
+            arm.hand = wall.getPos().add(Vec3d.of(wall.getSide().getVector()).multiply(-0.02));
+        }
+        if (target == null) return;
+
+        if (arm.grabbed >= 0) {
+            Entity e = mc.world.getEntityById(arm.grabbed);
+            if (e == null || e.isRemoved() || e.getBoundingBox().squaredMagnitude(player.getEyePos()) > 16) {
+                arm.grabbed = -1;
+                arm.spent = true;
+            } else {
+                ClientPlayNetworking.send(new Payloads.Drag(arm.grabbed, arm.hand));
+            }
+            return;
+        }
+        if (arm.anchor != null || arm.cooldown > 0) return;
+
+        double speed = arm.swing().length();
+        boolean hitting = fists || (arm.heldTicks > 6 && speed > SWING_HIT);
+
+        for (Entity e : mc.world.getOtherEntities(player,
+                new net.minecraft.util.math.Box(arm.prevHand, arm.hand).expand(0.3), x -> !x.isSpectator())) {
+            if (hitting) {
+                ClientPlayNetworking.send(new Payloads.Punch(e.getId(), (float) Math.max(speed, 0.2)));
+                arm.cooldown = 10;
+            } else {
+                arm.grabbed = e.getId();
+            }
+            return;
+        }
+
+        if (!touching) return;
+        Hand hand = arm.right ? Hand.MAIN_HAND : Hand.OFF_HAND;
+        if (hitting) {
+            ClientPlayNetworking.send(new Payloads.Smash(wall, (float) Math.max(speed, 0.25)));
+            arm.cooldown = 8;
+        } else if (player.getStackInHand(hand).getItem() instanceof BlockItem && !player.isSneaking()) {
+            ClientPlayNetworking.send(new Payloads.Place(arm.right, wall));
+            arm.spent = true;
+        } else {
+            arm.anchor = arm.hand;
+        }
+    }
+
+    private static void release(Arm arm) {
+        if (arm.grabbed >= 0) {
+            ClientPlayNetworking.send(new Payloads.Throw(arm.grabbed, arm.swing().multiply(2.5)));
+            arm.grabbed = -1;
+        }
+        arm.anchor = null;
+    }
+
+    /** While gripping, the body hangs opposite to where you look: look down to pull up. */
+    private static void climb(MinecraftClient mc, ClientPlayerEntity player) {
+        Vec3d sum = Vec3d.ZERO;
+        int count = 0;
+        for (Arm arm : new Arm[]{LEFT, RIGHT}) {
+            if (arm.anchor != null) {
+                sum = sum.add(arm.anchor);
+                count++;
+            }
+        }
+        if (count == 0) return;
+
+        if (mc.currentScreen == null && mc.options.jumpKey.isPressed()) {
+            for (Arm arm : new Arm[]{LEFT, RIGHT}) {
+                if (arm.anchor != null) {
+                    arm.anchor = null;
+                    arm.spent = true;
+                }
+            }
+            player.setVelocity(player.getVelocity().add(0, 0.42, 0));
+            return;
+        }
+
+        Vec3d feet = sum.multiply(1.0 / count)
+                .subtract(player.getRotationVec(1f).multiply(HANG_LENGTH))
+                .subtract(0, SHOULDER_HEIGHT, 0);
+        Vec3d pull = feet.subtract(player.getPos()).multiply(0.35);
+        if (pull.length() > 0.5) pull = pull.normalize().multiply(0.5);
+        player.setVelocity(pull);
+        ClientPlayNetworking.send(new Payloads.Cling());
+    }
+}
+
+{
+  "schemaVersion": 1,
+  "id": "ragdollarms",
+  "version": "0.1.0",
+  "name": "Ragdoll Arms",
+  "description": "Turn your arms into physical ragdoll limbs: grab, climb, fight and build.",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.ragdollarms.RagdollArms"],
+    "client": ["com.ragdollarms.client.RagdollArmsClient"]
+  },
+  "mixins": [{ "config": "ragdollarms.mixins.json", "environment": "client" }],
+  "depends": { "fabricloader": ">=0.16.0", "minecraft": "1.21.1", "java": ">=21", "fabric-api": "*" }
+}
+
+{
+  "category.ragdollarms": "Ragdoll Arms",
+  "key.ragdollarms.toggle": "Toggle ragdoll arms",
+  "key.ragdollarms.fists": "Fists (hit instead of grab)"
+}
+
+{
+  "required": true,
+  "package": "com.ragdollarms.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["MinecraftClientMixin", "HeldItemRendererMixin", "PlayerEntityRendererMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
+
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ragdoll-arms
+          path: build/libs/*.jar
+
+# Ragdoll Arms (Fabric, Minecraft Java 1.21.1)
+
+Status: first version, not yet compiled or played.
+
+## Build
+Online: put this folder in a GitHub repository (include `.github`). Open Actions,
+wait for "build", and download the `ragdoll-arms` artifact.
+
+On your computer: install JDK 21 and Gradle 8.12, then run `gradle build` here.
+The jar is in `build/libs/` (use the one without `-sources`).
+
+## Install
+Install Fabric Loader for 1.21.1, then put this jar and Fabric API in `mods`.
+On a server, both the server and each player need them.
+
+## Controls
+| Input | Action |
+|---|---|
+| R | Ragdoll arms on/off |
+| Hold left / right mouse | Reach with left / right arm |
+| Touch a wall or ledge | Grip it |
+| Look down / up while gripping | Pull up / lower yourself |
+| Jump while gripping | Let go and hop |
+| Touch a mob | Grab and drag it; flick and release to throw |
+| Hold button, then flick into something | Punch a mob or block |
+| Hold V + mouse button | Fists: every touch hits (easier mining) |
+| Block in hand, touch a surface | Place it (sneak to grip instead) |
+
+Right arm uses your main hand, left arm your off hand.
+
+## Limits
+- Other players do not see your floppy arms yet.
+- On multiplayer servers set `allow-flight=true`, or hanging may get you kicked.
+- Large mobs are too heavy to drag or throw.
+
+org.gradle.jvmargs=-Xmx2G
+minecraft_version=1.21.1
+yarn_mappings=1.21.1+build.3
+loader_version=0.16.10
+fabric_version=0.115.0+1.21.1
+
+pluginManagement {
+    repositories {
+        maven { url = 'https://maven.fabricmc.net/' }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+rootProject.name = 'ragdoll-arms'
